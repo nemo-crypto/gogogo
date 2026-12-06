@@ -11,6 +11,12 @@
 
 [本地启动速查](docs/local-startup.md)
 
+### 从风控测试定位仓位判断
+
+运行 `go test ./internal/risk`。打开测试文件，选一个有拒绝结果的案例，记录输入、限制与期望结果。
+
+能用同一个输入解释为什么策略产生信号后仍可能没有模拟成交。练习使用 Go 测试自带数据。 [查看相关代码或说明](internal/risk/model_test.go)
+
 ## 已实现功能
 
 - 本地 SQLite 数据库：`data.db`
