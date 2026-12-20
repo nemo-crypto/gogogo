@@ -107,6 +107,35 @@ INSERT INTO candles (
 	}
 }
 
+func TestDashboardCacheEvictsExpiredAndOldEntries(t *testing.T) {
+	t.Setenv("DASHBOARD_CACHE_TTL", "5m")
+	server := NewServer(nil, "")
+	expired := dashboardQuery{Symbol: "EXPIRED"}
+	server.dashCache[expired] = dashboardCacheEntry{expiresAt: time.Now().Add(-time.Minute)}
+
+	for i := 1; i <= dashboardCacheCapacity; i++ {
+		server.storeDashboardCache(dashboardQuery{Limit: i}, Data{})
+	}
+	if _, exists := server.dashCache[expired]; exists {
+		t.Fatal("expired query remained in the cache")
+	}
+	oldest := dashboardQuery{Limit: 1}
+	server.dashCache[oldest] = dashboardCacheEntry{expiresAt: time.Now().Add(time.Minute)}
+
+	newest := dashboardQuery{Limit: dashboardCacheCapacity + 1}
+	server.storeDashboardCache(newest, Data{})
+	server.storeDashboardCache(newest, Data{})
+	if len(server.dashCache) != dashboardCacheCapacity {
+		t.Fatalf("cache contains %d entries, want %d", len(server.dashCache), dashboardCacheCapacity)
+	}
+	if _, exists := server.cachedDashboard(oldest); exists {
+		t.Fatal("oldest cache entry was not evicted")
+	}
+	if _, exists := server.cachedDashboard(newest); !exists {
+		t.Fatal("new query was not cached")
+	}
+}
+
 func TestDashboardPage(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

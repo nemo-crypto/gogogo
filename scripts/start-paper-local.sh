@@ -10,7 +10,7 @@ PID_DIR="$RUNTIME_DIR/pids"
 LOG_DIR="$RUNTIME_DIR/logs"
 PID_FILE="$PID_DIR/paper-local-stack.pid"
 READY_FILE="$RUNTIME_DIR/paper-local-stack.ready"
-HTTP_ADDR="${HTTP_ADDR:-:8082}"
+HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:8082}"
 READY_TIMEOUT_SEC="${READY_TIMEOUT_SEC:-300}"
 
 mkdir -p "$PID_DIR" "$LOG_DIR"

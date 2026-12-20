@@ -22,12 +22,14 @@ import (
 //go:embed static/*
 var content embed.FS
 
+const dashboardCacheCapacity = 32
+
 type Server struct {
 	db        *sql.DB
 	haltFile  string
 	cacheTTL  time.Duration
 	cacheMu   sync.Mutex
-	dashCache map[string]dashboardCacheEntry
+	dashCache map[dashboardQuery]dashboardCacheEntry
 }
 
 func NewServer(db *sql.DB, haltFile string) *Server {
@@ -38,7 +40,7 @@ func NewServer(db *sql.DB, haltFile string) *Server {
 		db:        db,
 		haltFile:  haltFile,
 		cacheTTL:  dashboardCacheTTL(),
-		dashCache: make(map[string]dashboardCacheEntry),
+		dashCache: make(map[dashboardQuery]dashboardCacheEntry),
 	}
 }
 
@@ -133,21 +135,16 @@ type dashboardQuery struct {
 	Limit      int    `json:"limit"`
 }
 
-func (q dashboardQuery) cacheKey() string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d", q.Exchange, q.MarketType, q.Symbol, q.Interval, q.Limit)
-}
-
 func (s *Server) cachedDashboard(query dashboardQuery) (Data, bool) {
 	if s.cacheTTL <= 0 {
 		return Data{}, false
 	}
 	now := time.Now().UTC()
-	key := query.cacheKey()
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
-	entry, ok := s.dashCache[key]
-	if !ok || now.After(entry.expiresAt) {
-		delete(s.dashCache, key)
+	entry, ok := s.dashCache[query]
+	if !ok || !now.Before(entry.expiresAt) {
+		delete(s.dashCache, query)
 		return Data{}, false
 	}
 	return entry.data, true
@@ -159,8 +156,23 @@ func (s *Server) storeDashboardCache(query dashboardQuery, data Data) {
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
-	s.dashCache[query.cacheKey()] = dashboardCacheEntry{
-		expiresAt: time.Now().UTC().Add(s.cacheTTL),
+	now := time.Now()
+	var oldest dashboardQuery
+	var oldestExpiry time.Time
+	for key, entry := range s.dashCache {
+		if !now.Before(entry.expiresAt) {
+			delete(s.dashCache, key)
+			continue
+		}
+		if oldestExpiry.IsZero() || entry.expiresAt.Before(oldestExpiry) {
+			oldest, oldestExpiry = key, entry.expiresAt
+		}
+	}
+	if _, exists := s.dashCache[query]; !exists && len(s.dashCache) >= dashboardCacheCapacity {
+		delete(s.dashCache, oldest)
+	}
+	s.dashCache[query] = dashboardCacheEntry{
+		expiresAt: now.Add(s.cacheTTL),
 		data:      data,
 	}
 }

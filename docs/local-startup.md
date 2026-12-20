@@ -1,311 +1,137 @@
-# 本地启动脚本速查
+# 本地运行手册
 
-> 更新时间：2026-07-15
-> 默认链路：OneBullEx 永续合约 `BTCUSDT`，真实行情入库，本地 paper 模拟交易，Dashboard 看板。
+命令从仓库根目录执行。需要 Go 1.22+；示例中的 Shell 命令可在 macOS 或 Linux 上运行。Go 首次构建需要能下载依赖，项目的离线体验只使用本地 SQLite 和 HTTP。
 
-## 前置条件
+## 离线体验
 
-1. 本机已安装 **Go 1.22+**，且 `go version` 可用：
+用新的临时数据库记录两笔审计演练。一笔通过风控，一笔被拒绝，示例输入是固定测试参数。
 
 ```bash
-go version
-# 没有的话：
-brew install go
+demo_dir="$(mktemp -d)"
+demo_db="$demo_dir/demo.db"
+
+DATABASE_DSN="$demo_db" go run ./cmd/quantdb
+
+go run ./cmd/dryrunorder -dsn "$demo_db" \
+  -account demo-book -client-order-id offline-ok -submit-exchange=false \
+  -symbol BTCUSDT -side buy -price 60000 -quantity 0.02 \
+  -stop-price 58000 -leverage 2 -equity 10000
+
+go run ./cmd/dryrunorder -dsn "$demo_db" \
+  -account demo-book -client-order-id offline-reject -submit-exchange=false \
+  -symbol BTCUSDT -side buy -price 60000 -quantity 0.02 \
+  -stop-price 58000 -leverage 5 -equity 10000
+
+go run ./cmd/dailyreport -dsn "$demo_db"
+DATABASE_DSN="$demo_db" go run ./cmd/dashboard
 ```
 
-国内网络若拉依赖超时，脚本会默认使用 `GOPROXY=https://goproxy.cn,direct`。也可手动：
+看终端的 `risk_decision` 和 `risk_reason`。报告应显示 `orders=2` 且有拒绝事件。保持 Dashboard 运行，在另一个终端查询：
 
 ```bash
-export GOPROXY=https://goproxy.cn,direct
-export GOSUMDB=off
+curl -fsS http://127.0.0.1:8081/health
+curl -fsS 'http://127.0.0.1:8081/api/table?name=orders&limit=10'
 ```
 
-2. 在项目根目录准备 `.env.local`（已被 gitignore，不要提交）：
+浏览器打开 <http://127.0.0.1:8081>。模拟演练只写入订单审计，所以行情曲线和真实账户区域会为空。按 `Ctrl+C` 结束看板。
+
+## 启动模拟交易
+
+一键栈通过 OneBullEx **公开行情**驱动本地仓位。示例使用仓库的 `.runtime/paper.db`，便于与仓库原有 `data.db` 分开。
 
 ```bash
-cp .env.example .env.local
-```
-
-3. 每次切换 paper / 真实下单模式前，先停掉旧进程：
-
-```bash
-./scripts/stop-paper-local.sh
-```
-
-> 不要先单独敲 `bash` 再粘贴多行命令。应在项目根目录 **整段一次粘贴执行**，或写成单行。
-
-## 当前推荐启动命令
-
-> 现在默认策略档是 `micro-trend-1m`：`1m` 执行信号 + `5m EMA8/21` 趋势硬过滤。
-> 只要想切换 paper / 真实下单 / profile，先停旧服务，否则旧进程还会继续用旧参数跑。
-
-### A. 300U 小资金短线模拟：推荐先跑这个
-
-这条使用 OneBullEx 线上真实行情，但只在本地模拟仓位，**不会提交真实订单**。适合先观察 `micro-trend-1m` 是否能提高 1 分钟级别短线成交频率。
-
-```bash
-cd /Users/mac/Desktop/yoyo/gogogo
-./scripts/stop-paper-local.sh
-
-ONEBULLEX_LIVE_TRADING=false \
-SUBMIT_EXCHANGE=false \
-SYMBOL=BTCUSDT \
-PROFILE=micro-trend-1m \
-EQUITY=300 \
-POSITION_MODEL=AGGREGATION \
+mkdir -p .runtime
+DATABASE_DSN="$PWD/.runtime/paper.db" \
+ONEBULLEX_LIVE_TRADING=false SUBMIT_EXCHANGE=false \
+SYMBOL=BTCUSDT PROFILE=micro-trend-1m \
 ./scripts/start-paper-local.sh
-```
 
-### B. 真实下单：确认要实盘时再跑
-
-这条会使用 `.env.local` 里的真实 key，并且会向 OneBullEx 提交真实订单。真实下单风控资金优先使用 `LIVE_ACCOUNT=live-main` 的真实 USDT 快照，`EQUITY` 不作为实盘资金来源。
-
-```bash
-cd /Users/mac/Desktop/yoyo/gogogo
-./scripts/stop-paper-local.sh
-
-ONEBULLEX_LIVE_TRADING=true \
-SUBMIT_EXCHANGE=true \
-SYMBOL=BTCUSDT \
-PROFILE=micro-trend-1m \
-POSITION_MODEL=AGGREGATION \
-./scripts/start-paper-local.sh
-```
-
-启动后看状态和策略日志：
-
-```bash
 ./scripts/status-paper-local.sh
-tail -f .runtime/logs/papertrade.log
 ```
 
-停止：
+浏览器打开 <http://127.0.0.1:8082>。先看执行周期和趋势周期的最新 K 线，再看信号与模拟仓位。更换模式、交易对或 profile 时，先执行 `./scripts/stop-paper-local.sh`，再重新启动。
 
-```bash
-./scripts/stop-paper-local.sh
-```
+### 启动脚本运行哪些服务
 
-## 详细说明：两条一键命令
-
-### 1. OneBullEx 线上真实数据 + 本地模拟仓位 + 回测数据入库
-
-这条只用 OneBullEx 公开线上行情，**不会提交真实订单**；策略会写入本地 paper 仓位、订单、风控事件、回测结果和行情数据。
-
-```bash
-cd /Users/mac/Desktop/yoyo/gogogo
-
-ONEBULLEX_LIVE_TRADING=false \
-SUBMIT_EXCHANGE=false \
-SYMBOL=BTCUSDT \
-PROFILE=micro-trend-1m \
-EQUITY=300 \
-POSITION_MODEL=AGGREGATION \
-./scripts/start-paper-local.sh
-```
-
-启动成功后再看日志：
-
-```bash
-./scripts/status-paper-local.sh
-tail -f .runtime/logs/papertrade.log
-```
-
-停止：
-
-```bash
-./scripts/stop-paper-local.sh
-```
-
-### 2. OneBullEx 线上真实数据 + 真实 key + 真实下单 + 回测数据入库
-
-真实 key 直接放在项目根目录 `.env.local`，启动脚本会自动读取；启动命令里不用复制、脱敏或重复配置 key。只要确认 `.env.local` 里已有 `ONEBULLEX_BASE_URL` / `ONEBULLEX_API_KEY` / `ONEBULLEX_SECRET_KEY`。
-
-日常可把 `.env.local` 里的 `ONEBULLEX_LIVE_TRADING` 保持 `false`；真实下单只在启动时显式打开两个开关：
-
-```bash
-cd /Users/mac/Desktop/yoyo/gogogo
-./scripts/stop-paper-local.sh
-
-ONEBULLEX_LIVE_TRADING=true \
-SUBMIT_EXCHANGE=true \
-SYMBOL=BTCUSDT \
-PROFILE=micro-trend-1m \
-POSITION_MODEL=AGGREGATION \
-./scripts/start-paper-local.sh
-```
-
-默认跑 `BTCUSDT` / `micro-trend-1m`。普通模拟建议用 `EQUITY=300` 对齐小资金场景；真实下单时风控会优先使用 `LIVE_ACCOUNT=live-main` 的真实 USDT 快照，不会把本地模拟余额混写到 `live-main`。要改参数就在同一行追加覆盖，例如 `SYMBOL=ETHUSDT EQUITY=300`。
-
-## 小资金短线档位备忘
-
-下次忘记时先看这里：
-
-- 当前一键脚本默认已经是 `PROFILE=micro-trend-1m`，不需要再手动切 `aggressive`。
-- 300U 左右账户优先用 `micro-trend-1m`；`small-scalp-fast` 是稍稳一点的 5m 快速档，`small-scalp` 更保守，`aggressive` 只作为 paper/backtest 研究档。
-- 模拟跑 300U 效果时用 `PROFILE=micro-trend-1m EQUITY=300 ./scripts/start-paper-local.sh`；真实下单时 `EQUITY` 只影响本地兜底展示，风控资金以 `LIVE_ACCOUNT=live-main` 最新真实 USDT 余额快照为准。
-- `micro-trend-1m` 核心参数：`1m` 执行、`5m EMA8/21` 趋势过滤、`3x`、`risk_pct=0.5`、`max_margin_pct=45`、`max_balance_use_pct=75`、`max_order_risk_pct=0.8`、`min_signal_score=0.35`、`min_volume_ratio=0.50`、`max_entry_extension_pct=0.50`、`max_candle_age=2m`。
-- BTCUSDT 仍受交易所最小下单量约束：`min_order_quantity=0.001 BTC`。余额太低时，即使用 `micro-trend-1m`，也可能被最小数量、保证金占用、可用余额占用或强平距离风控拦住，这是正常保护。
-- 切换 paper / 真实下单 / profile 前先执行 `./scripts/stop-paper-local.sh`，否则旧进程还在，新参数不会生效。
-
-这条会：
-
-1. 校验 Go、校验 API key 是否已从 `.env.local` 加载
-2. 同步一次真实账户快照和持仓配置到 `data.db`
-3. 持续同步真实行情（K 线 / mark price / funding）入库；K 线默认按本地最新 candle 增量补齐
-4. 启动策略并带 `-submit-exchange` 向 OneBullEx **真实下单**
-5. 同时把回测结果、本地订单、风控事件、行情写入 `data.db`
-6. 启动 Dashboard
-
-真实下单日志：
-
-```bash
-./scripts/status-paper-local.sh
-tail -f .runtime/logs/papertrade.log
-tail -f .runtime/logs/accountsnapshot.log
-```
-
-停止：
-
-```bash
-./scripts/stop-paper-local.sh
-```
-
-> 风险提示：第二条会真实下单。`POSITION_MODEL=AGGREGATION` 表示 OneBullEx 单向持仓，下单用 `positionSide=BOTH`；双向持仓用 `POSITION_MODEL=DISAGGREGATION` 或留空，让策略按 LONG/SHORT 推断。
-
-## 启动失败时优先看这些
-
-| 现象 | 原因 | 处理 |
+| 服务 | 作用 | 默认日志 |
 | --- | --- | --- |
-| `go: command not found` | 本机没有 Go，或不在 PATH | `brew install go`，新开终端后再启 |
-| `proxy.golang.org ... i/o timeout` | 默认 Go 代理不可达 | 脚本会自动用 `goproxy.cn`；也可手动 `export GOPROXY=https://goproxy.cn,direct` |
-| `context deadline exceeded` 访问 OneBullEx | 访问交易所 API 超时 | 本机有 ClashX 时在 `.env.local` 加 `HTTP_PROXY=http://127.0.0.1:7890`、`HTTPS_PROXY=http://127.0.0.1:7890`、`NO_PROXY=localhost,127.0.0.1` 后重启 |
-| `papertrade.log: No such file` | 栈其实没起来，只是旧文档/假成功 | 看 `.runtime/logs/supervisor.log` 和 `quantdb.log` |
-| `already running` | 旧进程还在，新开关不会生效 | 先 `./scripts/stop-paper-local.sh` |
-| `SUBMIT_EXCHANGE=true requires ONEBULLEX_LIVE_TRADING=true` | 只开了一个开关 | 两个开关必须都是 `true` |
-| `requires ONEBULLEX_API_KEY ...` | `.env.local` 缺 key | 补齐 key 后重试 |
-| Dashboard 打不开 | 默认端口是 `8082` | 打开 `http://localhost:8082`；或用 `HTTP_ADDR=:8083` 改端口 |
+| `quantdb` | 初始化数据库结构 | `.runtime/logs/quantdb.log` |
+| `marketsync` | 同步执行/趋势 K 线、标记价和资金费率 | `marketsync-klines-1m.log`、`marketsync-klines-5m.log`、`marketsync-mark-price.log`、`marketsync-funding.log` |
+| `papertrade` | 定期评估信号、模拟开平仓和写入审计记录 | `papertrade.log` |
+| `accountsnapshot` | 开启私有只读同步时，读取账户余额、仓位等 | `accountsnapshot.log` |
+| `dashboard` | 展示当前数据库 | `dashboard.log` |
+| supervisor | 构建、启动、监看子进程 | `supervisor.log` |
 
-命令行传入的 `ONEBULLEX_LIVE_TRADING` / `SUBMIT_EXCHANGE` / `SYMBOL` 等会覆盖 `.env.local` 同名项；API key 仍只从 `.env.local` 读取。
+一键启动的就绪标记是 `.runtime/paper-local-stack.ready`。可执行文件放在 `.runtime/bin/`，PID 放在 `.runtime/pids/`。默认启动时会把旧日志归档到 `.runtime/logs/archive/`。
 
-## 日常只用这些命令
+### 常用配置
 
-| 命令 | 干啥 |
+| 配置 | 一键脚本默认值 | 含义 |
+| --- | --- | --- |
+| `DATABASE_DSN` | 仓库根目录的 `data.db` | 本地 SQLite 路径 |
+| `SYMBOL` / `EQUITY` | `BTCUSDT` / `1000` | 交易对与模拟初始权益 |
+| `PROFILE` | `micro-trend-1m` | 以 `1m` 生成执行信号，使用 `5m EMA8/21` 趋势过滤 |
+| `TREND_FILTER` | `true` | 开启趋势过滤。基础档采用 `15m` 与 `1h`，`small-scalp` 和 `small-scalp-fast` 默认使用 `15m` |
+| `POLL_INTERVAL` | `15s` | 策略及标记价默认轮询间隔 |
+| `PERSIST_INTERVAL` / `BACKTEST_INTERVAL` | `1m` / `5m` | 观望记录与回测记录的写入节流 |
+| `FUNDING_POLL_INTERVAL` / `MARK_PRICE_RETENTION` | `30m` / `168h` | 资金费率更新间隔和标记价保留时长 |
+| `BREAKEVEN_STOP` / `TRAILING_STOP` | `true` / `true` | 模拟仓位保本和追踪止损。默认保本触发为 `1R`，追踪触发为 `1.5R`，追踪距离为 `1.2 × ATR` |
+| `HTTP_ADDR` | `127.0.0.1:8082` | 一键看板地址。单独运行 Dashboard 默认使用 `127.0.0.1:8081` |
+| `POSITION_MODEL` | 留空 | 可显式设为 `AGGREGATION`（单向）或 `DISAGGREGATION`（双向） |
+
+直接运行 Go 命令时，读取顺序为非空进程环境、`.env.local`、`.env`、程序默认值。用 `go run ./cmd/<命令> -h` 查看各命令支持的参数。一键脚本从环境读取运行参数，可在项目目录的 `.env.local` 配置交易所连接环境；交易对、profile、模式、数据库路径等栈参数在启动命令前传入。示例变量见 [`.env.example`](../.env.example)。
+
+调试可在前台运行 `./scripts/run-paper-local-stack.sh`；也支持 `./scripts/start-paper-screen.sh`。macOS 托管入口是 `./scripts/install-paper-launchd.sh`，可用 `./scripts/uninstall-paper-launchd.sh` 卸载。选择一种启动方式，避免多套进程共用 `.runtime` 和账户状态。
+
+## 运行模式
+
+| 模式 | `ONEBULLEX_LIVE_TRADING` | `SUBMIT_EXCHANGE` | 默认账户和行为 |
+| --- | --- | --- | --- |
+| 公开行情模拟 | `false` | `false` | 用公开行情驱动本地账户 `paper` |
+| 私有账户只读同步 + 模拟 | `true` | `false` | 读取真实账户 `LIVE_ACCOUNT`（默认 `live-main`），模拟使用 `paper-live-main` |
+| 实盘提交 | `true` | `true` | 允许风控通过的订单提交到交易所，默认使用 `live-main` |
+
+调用私有 API 需要有效的 `ONEBULLEX_API_KEY` 与 `ONEBULLEX_SECRET_KEY`。直接运行 `papertrade` 或 `dryrunorder` 时，入口开关对应 CLI 参数 `-submit-exchange`；只有同时开启交易所客户端的开关才会发送订单。实盘模式的风控资金优先取最新的真实余额快照。模拟 `EQUITY` 与实盘余额分别核对。
+
+## 定位问题
+
+| 现象 | 先看什么 |
 | --- | --- |
-| `./scripts/start-paper-local.sh` | 一键后台启动整套本地服务。 |
-| `./scripts/status-paper-local.sh` | 查看服务是否在跑、PID 和日志路径。 |
-| `./scripts/stop-paper-local.sh` | 停止整套本地服务。 |
-| `tail -f .runtime/logs/papertrade.log` | 查看策略运行日志。 |
-| `tail -f .runtime/logs/marketsync-klines-1m.log` | 查看执行周期 K 线同步日志，默认 `micro-trend-1m` 是 `1m`。 |
-| `tail -f .runtime/logs/marketsync-klines-5m.log` | 查看趋势周期 K 线同步日志；`micro-trend-1m` 的趋势和宏观趋势都用 `5m`。 |
-| `tail -f .runtime/logs/marketsync-klines-15m.log` | 查看 5m 快速档趋势 K 线日志；`small-scalp-fast` / `small-scalp` 才需要 `15m`。 |
-| `tail -f .runtime/logs/marketsync-klines-1h.log` | 查看宏观趋势周期 K 线同步日志；仅 aggressive/手动指定 `MACRO_TREND_INTERVAL=1h` 时会启动。 |
-| `tail -f .runtime/logs/marketsync-mark-price.log` | 查看 mark price 同步日志。 |
-| `tail -f .runtime/logs/marketsync-funding.log` | 查看资金费率同步日志。 |
-| `tail -f .runtime/logs/accountsnapshot.log` | 查看真实账户快照同步日志，只在真实交易模式启动时会有内容。 |
-| `tail -f .runtime/logs/dashboard.log` | 查看看板服务日志。 |
-| `tail -f .runtime/logs/supervisor.log` | 查看 supervisor 汇总日志（启动失败先看这个）。 |
+| 首次构建提示找不到 Go 或依赖下载超时 | 查 `go version` 和 `go env GOPROXY GOSUMDB`。一键脚本支持用 `GOPROXY` 或 `GOPROXY_OVERRIDE` 指定依赖源 |
+| 看板打不开 | 查端口、`status-paper-local.sh`、`supervisor.log` 与 `dashboard.log`。确认单独入口用 `8081`，一键入口用 `8082` |
+| 公开行情启动超时 | 查执行周期的 `marketsync-klines-*.log`，核对网络、交易对和周期支持情况 |
+| 页面有行情，策略没有新订单 | 看行情时间、已闭合 K 线数量、`papertrade.log` 与 `signals.raw_features_json`，再查 `risk_events` |
+| 看板显示的数据与命令输出不一致 | 核对两边的 `DATABASE_DSN`、交易对、周期和账户 ID。看板聚合数据默认有 2 秒缓存 |
+| 改了设置但旧行为还在 | 用 `status-paper-local.sh` 确认进程，停掉旧栈后带新参数启动 |
 
-启动后看板地址：
+## 备份和恢复
 
-```text
-http://localhost:8082
-```
-
-## 一键启动会做什么
-
-`./scripts/start-paper-local.sh` 会拉起 supervisor，supervisor 会自动管理：
-
-| 子进程 | 干啥 |
-| --- | --- |
-| `quantdb` | 初始化/更新数据库表结构。 |
-| `marketsync-klines-1m` | 持续同步执行周期 K 线；默认 `micro-trend-1m` 会启动。 |
-| `marketsync-klines-5m` | 持续同步趋势过滤 K 线；默认 `micro-trend-1m` 用 `5m EMA8/21`。 |
-| `marketsync-klines-15m` | 持续同步 5m 快速档趋势 K 线；`small-scalp-fast` / `small-scalp` 才需要。 |
-| `marketsync-klines-1h` | 持续同步宏观趋势确认 K 线；aggressive 或手动指定 `MACRO_TREND_INTERVAL=1h` 时启动。 |
-| `marketsync-mark-price` | 持续同步真实 mark price。 |
-| `marketsync-funding` | 持续同步资金费率。 |
-| `accountsnapshot` | `ONEBULLEX_LIVE_TRADING=true` 时持续只读同步真实余额、持仓和仓位配置。 |
-| `papertrade` | 持续运行策略；默认按新 K 线/节流间隔入库，`SUBMIT_EXCHANGE=true` 时真实下单。 |
-| `dashboard` | 启动本地看板。 |
-
-默认参数：
-
-| 参数 | 默认值 |
-| --- | --- |
-| 交易对 | `BTCUSDT` |
-| 策略档位 | `micro-trend-1m` |
-| K 线周期 | `1m` 执行信号，`5m` 趋势过滤 |
-| paper 账户 | 普通 paper 为 `paper`；真实 key dry-run 为 `paper-live-main`；真实下单为 `live-main` |
-| 真实账户快照 | `LIVE_ACCOUNT=live-main` |
-| paper 权益 | 模拟模式默认 `1000 USDT`；真实下单模式使用最新真实 USDT 余额做风控资金 |
-| 看板端口 | `:8082` |
-| 1m / 5m 行情轮询 | `15s` / `15s`；1m 轮询更快，但策略仍只使用已闭合 1m K 线 |
-| 15m / 1h K 线轮询 | `90s` / `5m`；默认 `micro-trend-1m` 不单独启动 `15m` / `1h` |
-| paper hold 入库节流 | `PERSIST_INTERVAL=1m` |
-| 回测入库节流 | `BACKTEST_INTERVAL=5m` |
-| 资金费率轮询 | `30m` |
-| mark price 保留 | `MARK_PRICE_RETENTION=168h` |
-| 趋势过滤 | 默认开启；`micro-trend-1m` 使用 `5m EMA8/21`，`small-scalp-fast` 使用 `15m EMA8/21`，aggressive/默认手动档使用 `15m EMA20/60 + 1h EMA20/60` |
-| 保本止损 | 默认开启，浮盈达到 `1R` 后移动到保本价 |
-| ATR 追踪止损 | 默认开启，浮盈达到 `1.5R` 后按 `1.2 * ATR` 追踪 |
-| 实盘交易 | 默认关闭；必须同时设置 `ONEBULLEX_LIVE_TRADING=true` 和 `SUBMIT_EXCHANGE=true` |
-
-## 常用变体
-
-| 命令 | 干啥 |
-| --- | --- |
-| `SYMBOL=ETHUSDT ./scripts/start-paper-local.sh` | 改跑 `ETHUSDT`。 |
-| `EQUITY=2000 ./scripts/start-paper-local.sh` | 改 paper 初始权益为 `2000 USDT`。 |
-| `PROFILE=micro-trend-1m EQUITY=300 ./scripts/start-paper-local.sh` | 按 300U 左右小资金 1m 短线趋势档运行，成交频率最高。 |
-| `PROFILE=small-scalp-fast EQUITY=300 ./scripts/start-paper-local.sh` | 切回 5m 快速档，成交频率低于 1m 档。 |
-| `PROFILE=small-scalp EQUITY=300 ./scripts/start-paper-local.sh` | 用更稳的小资金短线档，成交频率低于 fast。 |
-| `PROFILE=aggressive ./scripts/start-paper-local.sh` | 切回更激进的研究档，保证金和单笔风险更高。 |
-| `HTTP_ADDR=:8083 ./scripts/start-paper-local.sh` | 改看板端口为 `8083`。 |
-| `ONEBULLEX_LIVE_TRADING=true SUBMIT_EXCHANGE=false ./scripts/start-paper-local.sh` | 用真实 key 只读同步真实账户 + 真实行情，但策略仍 dry-run，不真实下单。 |
-| `PROFILE=manual INTERVAL=5m EQUITY=10000 ./scripts/start-paper-local.sh` | 使用更保守的 `5m` 手动档。 |
-| `TREND_FILTER=false ./scripts/start-paper-local.sh` | 临时关闭高周期趋势过滤，只建议调试时使用。 |
-| `PERSIST_INTERVAL=30s BACKTEST_INTERVAL=10m ./scripts/start-paper-local.sh` | 调整 paper 入库和回测入库频率。 |
-| `TREND_INTERVAL=30m MACRO_TREND_INTERVAL=2h ./scripts/start-paper-local.sh` | 改趋势过滤周期，同时会同步对应 K 线。 |
-| `BREAKEVEN_STOP=false TRAILING_STOP=false ./scripts/start-paper-local.sh` | 临时关闭保护止损，只建议对比回测/调试时使用。 |
-| `TRAILING_ACTIVATION_R=2.0 TRAILING_ATR_MULT=1.5 ./scripts/start-paper-local.sh` | 调整 ATR 追踪止损触发和宽度。 |
-| `POSITION_MODEL=AGGREGATION ./scripts/start-paper-local.sh` | 按 OneBullEx 单向持仓模式运行，模拟模式不会真实下单。 |
-| `SYMBOL=ETHUSDT EQUITY=2000 HTTP_ADDR=:8083 ./scripts/start-paper-local.sh` | 同时改交易对、权益和端口。 |
-
-## 调试和托管
-
-| 命令 | 干啥 |
-| --- | --- |
-| `./scripts/run-paper-local-stack.sh` | 前台运行整套服务，适合调试，按 `Ctrl+C` 停止。 |
-| `./scripts/start-paper-screen.sh` | 用 `screen` 启动整套服务，终端关了也能重新进入。 |
-| `screen -r gogogo-paper` | 重新进入 `screen` 会话看运行输出。 |
-| `./scripts/install-paper-launchd.sh` | 安装 macOS LaunchAgent，登录后自动常驻。 |
-| `launchctl print gui/$(id -u)/com.gogogo.paper-local-stack` | 查看 LaunchAgent 状态。 |
-| `./scripts/uninstall-paper-launchd.sh` | 卸载 LaunchAgent。 |
-
-## 文件位置
-
-| 路径 | 干啥 |
-| --- | --- |
-| `.runtime/logs/` | 所有本地服务日志。 |
-| `.runtime/pids/` | 所有本地服务 PID。 |
-| `.runtime/bin/` | 本地编译出的可执行文件（启动脚本自动构建）。 |
-| `.runtime/paper-local-stack.ready` | 启动就绪标记；没有这个文件说明栈未真正起来。 |
-| `.runtime/logs/supervisor.log` | supervisor 启动和异常日志。 |
-| `.runtime/logs/launchd.out.log` | LaunchAgent 标准输出。 |
-| `.runtime/logs/launchd.err.log` | LaunchAgent 错误输出。 |
-| `data.db` | 本地 SQLite 数据库。 |
-
-## 安全说明
-
-这些本地启动脚本默认只跑 paper 模拟仓，不会提交真实订单。
-
-真实订单必须同时满足：
+SQLite 正在用 WAL 时，使用内置命令生成一致性快照。它会包含备份开始前已提交的 WAL 数据，并在成功后生成 `data-<UTC时间>.db`。同名目标留在原处，重复运行请使用不同时间或备份目录。备份目录应位于支持硬链接的本地文件系统。
 
 ```bash
-ONEBULLEX_LIVE_TRADING=true
-SUBMIT_EXCHANGE=true
+DATABASE_DSN="$PWD/.runtime/paper.db" \
+BACKUP_PATH="$PWD/.runtime/backups" \
+go run ./cmd/backupdb
 ```
 
-并且 `.env.local` 里已配置有效的 `ONEBULLEX_API_KEY` / `ONEBULLEX_SECRET_KEY`。
+把命令输出的 `target=` 路径填到 `backup_db`，先用报告检查。需要打开看板验证时，复制到另一个临时目录，避免用于验证的进程写入备份原件。
 
-只设置其中一个不会进入完整真实交易模式。日常调试优先使用第一条模拟命令。
+```bash
+backup_db=/absolute/path/to/data-YYYYMMDDTHHMMSSZ.db
+restore_dir="$(mktemp -d)"
+cp "$backup_db" "$restore_dir/restored.db"
+go run ./cmd/dailyreport -dsn "$restore_dir/restored.db"
+DATABASE_DSN="$restore_dir/restored.db" go run ./cmd/dashboard
+```
+
+确认数据后，可停掉旧栈，将 `DATABASE_DSN` 指向已验证的恢复副本再启动。仓库已经跟踪的数据库、WAL 和历史备份仍属于 Git 版本内容，新备份请写入本地数据目录。
+
+## 人工急停
+
+```bash
+go run ./cmd/emergency -action status
+go run ./cmd/emergency -action halt
+go run ./cmd/emergency -action resume
+```
+
+当前实现通过 `.runtime/halt` 记录人工状态，看板会读取这个标记。**交易执行链路尚未接入该标记**。需要停止自动提交时，停止运行栈；交易所中的存量委托和仓位仍需在交易所核对。

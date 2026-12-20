@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"gogogo/internal/config"
@@ -16,7 +17,7 @@ import (
 )
 
 func main() {
-	addr := env("HTTP_ADDR", ":8081")
+	addr := env("HTTP_ADDR", "127.0.0.1:8081")
 	dsn := env("DATABASE_DSN", "data.db")
 	haltFile := env("HALT_FILE", ".runtime/halt")
 
@@ -38,9 +39,18 @@ func main() {
 		log.Fatalf("init sqlite schema: %v", err)
 	}
 
-	server := dashboard.NewServer(db, haltFile)
-	log.Printf("dashboard listening on http://localhost%s, sqlite dsn=%s", addr, dsn)
-	if err := http.ListenAndServe(addr, server.Routes()); err != nil {
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           dashboard.NewServer(db, haltFile).Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	displayAddr := addr
+	if strings.HasPrefix(addr, ":") {
+		displayAddr = "localhost" + addr
+	}
+	log.Printf("dashboard listening on http://%s", displayAddr)
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatalf("dashboard stopped: %v", err)
 	}
 }
