@@ -13,9 +13,10 @@ import (
 var ErrNotEnoughData = errors.New("not enough data")
 
 type SMAConfig struct {
-	FastWindow int
-	SlowWindow int
-	FeeRate    float64
+	FastWindow   int
+	SlowWindow   int
+	FeeRate      float64
+	FundingRates []marketdata.FundingRate
 }
 
 type ScalpTPSLConfig struct {
@@ -41,33 +42,46 @@ type ScalpTPSLConfig struct {
 	MaxATRPct            float64
 	VolumeWindow         int
 	MinVolumeRatio       float64
+	FundingRates         []marketdata.FundingRate
 	MaxEntryExtensionPct float64
 	PullbackLookback     int
 	PullbackTolerancePct float64
 }
 
 type Trade struct {
-	EntryTime  time.Time
-	ExitTime   time.Time
-	EntryPrice float64
-	ExitPrice  float64
-	ReturnPct  float64
+	EntryTime          time.Time
+	ExitTime           time.Time
+	EntryPrice         float64
+	ExitPrice          float64
+	ReturnPct          float64 // Gross price return retained for existing callers.
+	NetReturnPct       float64
+	NetPnL             float64 // In the same units as normalized equity.
+	TradingCostPct     float64
+	FundingCostPct     float64
+	FundingSettlements int
 }
 
 type Result struct {
-	StrategyName     string
-	Symbol           string
-	Interval         string
-	Start            time.Time
-	End              time.Time
-	InitialEquity    float64
-	FinalEquity      float64
-	TotalReturnPct   float64
-	BuyHoldReturnPct float64
-	ExcessReturnPct  float64
-	MaxDrawdownPct   float64
-	Trades           []Trade
-	WinRatePct       float64
+	StrategyName       string
+	Symbol             string
+	Interval           string
+	Start              time.Time
+	End                time.Time
+	InitialEquity      float64
+	FinalEquity        float64
+	TotalReturnPct     float64
+	BuyHoldReturnPct   float64
+	ExcessReturnPct    float64
+	MaxDrawdownPct     float64
+	Trades             []Trade
+	WinRatePct         float64 // Gross win rate retained for existing callers.
+	NetWinRatePct      float64
+	GrossExpectancyPct float64
+	NetExpectancyPct   float64
+	ProfitFactor       float64
+	CostDragPct        float64
+	FundingCostPct     float64
+	TradesPerDay       float64
 }
 
 func RunSMACrossover(candles []marketdata.Candle, config SMAConfig) (Result, error) {
@@ -94,89 +108,32 @@ func RunSMACrossover(candles []marketdata.Candle, config SMAConfig) (Result, err
 		return Result{}, err
 	}
 
-	equity := 1.0
-	peak := equity
-	maxDrawdown := 0.0
+	book, err := newTradeBook(config.FeeRate, config.FundingRates)
+	if err != nil {
+		return Result{}, err
+	}
 	inPosition := false
-	entryPrice := 0.0
-	entryTime := time.Time{}
-	trades := make([]Trade, 0)
-
 	for i := config.SlowWindow; i < len(candles)-1; i++ {
 		fast := sma(closes, i, config.FastWindow)
 		slow := sma(closes, i, config.SlowWindow)
-		nextPrice := closes[i+1]
+		nextTime, nextPrice := closeTime(candles[i+1]), closes[i+1]
 
-		if !inPosition && fast > slow {
+		switch {
+		case !inPosition && fast > slow:
+			book.open(nextTime, nextPrice, 1)
 			inPosition = true
-			entryPrice = nextPrice
-			entryTime = candles[i+1].OpenTime
-			equity *= 1 - config.FeeRate
-			continue
-		}
-
-		if inPosition && fast < slow {
-			tradeReturn := (nextPrice - entryPrice) / entryPrice
-			equity *= 1 + tradeReturn
-			equity *= 1 - config.FeeRate
-
-			trades = append(trades, Trade{
-				EntryTime:  entryTime,
-				ExitTime:   candles[i+1].OpenTime,
-				EntryPrice: entryPrice,
-				ExitPrice:  nextPrice,
-				ReturnPct:  tradeReturn * 100,
-			})
-
+		case inPosition && fast < slow:
+			book.close(nextTime, nextPrice)
 			inPosition = false
-			entryPrice = 0
-			entryTime = time.Time{}
-		}
-
-		if equity > peak {
-			peak = equity
-		}
-		if peak > 0 {
-			drawdown := (peak - equity) / peak
-			if drawdown > maxDrawdown {
-				maxDrawdown = drawdown
-			}
+		case inPosition:
+			book.settle(nextTime)
 		}
 	}
-
 	if inPosition {
-		last := candles[len(candles)-1]
-		lastPrice := closes[len(closes)-1]
-		tradeReturn := (lastPrice - entryPrice) / entryPrice
-		equity *= 1 + tradeReturn
-		equity *= 1 - config.FeeRate
-		trades = append(trades, Trade{
-			EntryTime:  entryTime,
-			ExitTime:   last.OpenTime,
-			EntryPrice: entryPrice,
-			ExitPrice:  lastPrice,
-			ReturnPct:  tradeReturn * 100,
-		})
+		last := len(candles) - 1
+		book.close(closeTime(candles[last]), closes[last])
 	}
-
-	buyHoldReturn := (closes[len(closes)-1] - closes[0]) / closes[0] * 100
-	totalReturn := (equity - 1) * 100
-
-	return Result{
-		StrategyName:     fmt.Sprintf("sma_crossover_%d_%d", config.FastWindow, config.SlowWindow),
-		Symbol:           candles[0].Symbol,
-		Interval:         candles[0].Interval,
-		Start:            candles[0].OpenTime,
-		End:              candles[len(candles)-1].OpenTime,
-		InitialEquity:    1,
-		FinalEquity:      equity,
-		TotalReturnPct:   totalReturn,
-		BuyHoldReturnPct: buyHoldReturn,
-		ExcessReturnPct:  totalReturn - buyHoldReturn,
-		MaxDrawdownPct:   maxDrawdown * 100,
-		Trades:           trades,
-		WinRatePct:       winRate(trades),
-	}, nil
+	return book.result(fmt.Sprintf("sma_crossover_%d_%d", config.FastWindow, config.SlowWindow), candles, closes), nil
 }
 
 func RunScalpTPSL(candles []marketdata.Candle, config ScalpTPSLConfig) (Result, error) {
@@ -197,145 +154,74 @@ func RunScalpTPSL(candles []marketdata.Candle, config ScalpTPSLConfig) (Result, 
 		return Result{}, err
 	}
 
-	equity := 1.0
-	peak := equity
-	maxDrawdown := 0.0
-	inPosition := false
-	positionSide := "long"
-	entryPrice := 0.0
-	entryTime := time.Time{}
-	takeProfitPrice := 0.0
-	stopLossPrice := 0.0
+	book, err := newTradeBook(config.FeeRate+config.SlippageRate, config.FundingRates)
+	if err != nil {
+		return Result{}, err
+	}
+	positionSide := ""
+	entryIndex := -1
+	var takeProfitPrice, stopLossPrice float64
 	cooldownUntil := -1
-	trades := make([]Trade, 0)
-	costRate := config.FeeRate + config.SlippageRate
+	reversalPending := false
 
-	updateDrawdown := func() {
-		if equity > peak {
-			peak = equity
-		}
-		if peak > 0 {
-			drawdown := (peak - equity) / peak
-			if drawdown > maxDrawdown {
-				maxDrawdown = drawdown
-			}
-		}
-	}
-	closePosition := func(index int, exitPrice float64) {
-		tradeReturn := (exitPrice - entryPrice) / entryPrice
-		if positionSide == "short" {
-			tradeReturn = (entryPrice - exitPrice) / entryPrice
-		}
-		equity *= 1 + tradeReturn
-		equity *= 1 - costRate
-		trades = append(trades, Trade{
-			EntryTime:  entryTime,
-			ExitTime:   candles[index].OpenTime,
-			EntryPrice: entryPrice,
-			ExitPrice:  exitPrice,
-			ReturnPct:  tradeReturn * 100,
-		})
-		inPosition = false
-		positionSide = "long"
-		entryPrice = 0
-		entryTime = time.Time{}
-		takeProfitPrice = 0
-		stopLossPrice = 0
-		cooldownUntil = index + config.CooldownBars
-		updateDrawdown()
-	}
-
-	for i := config.SlowWindow; i < len(candles)-1; i++ {
-		fast := sma(closes, i, config.FastWindow)
-		slow := sma(closes, i, config.SlowWindow)
-		nextPrice := closes[i+1]
-
-		if inPosition {
-			if positionSide == "short" {
-				// For a short position, profit is taken below entry and stop loss is above entry.
-				if exitPrice, ok := scalpIntrabarExitPrice(positionSide, takeProfitPrice, stopLossPrice, highs[i], lows[i]); ok {
-					closePosition(i, exitPrice)
-					continue
-				}
-				switch {
-				case fast > slow:
-					closePosition(i+1, nextPrice)
-					continue
-				}
-			} else {
-				// For a long position, profit is taken above entry and stop loss is below entry.
-				if exitPrice, ok := scalpIntrabarExitPrice(positionSide, takeProfitPrice, stopLossPrice, highs[i], lows[i]); ok {
-					closePosition(i, exitPrice)
-					continue
-				}
-				switch {
-				case fast < slow:
-					closePosition(i+1, nextPrice)
-					continue
-				}
-			}
-		}
-
-		if !inPosition && i >= cooldownUntil {
-			switch scalpSignalAt(closes, highs, lows, volumes, i, config) {
-			case "long":
-				tpPct, slPct, ok := scalpTPSLPercents(closes, highs, lows, i, config)
-				if !ok {
-					continue
-				}
-				inPosition = true
-				positionSide = "long"
-				entryPrice = nextPrice
-				entryTime = candles[i+1].OpenTime
-				takeProfitPrice = entryPrice * (1 + tpPct/100)
-				stopLossPrice = entryPrice * (1 - slPct/100)
-				equity *= 1 - costRate
-				updateDrawdown()
-				continue
-			case "short":
-				tpPct, slPct, ok := scalpTPSLPercents(closes, highs, lows, i, config)
-				if !ok {
-					continue
-				}
-				inPosition = true
-				positionSide = "short"
-				entryPrice = nextPrice
-				entryTime = candles[i+1].OpenTime
-				takeProfitPrice = entryPrice * (1 - tpPct/100)
-				stopLossPrice = entryPrice * (1 + slPct/100)
-				equity *= 1 - costRate
-				updateDrawdown()
+	for i := config.SlowWindow; i < len(candles); i++ {
+		if positionSide != "" && i > entryIndex {
+			if exitPrice, ok := scalpIntrabarExitPrice(positionSide, takeProfitPrice, stopLossPrice, highs[i], lows[i]); ok {
+				// With OHLC data, exact intrabar exit time is unknown. Charge
+				// funding through the opening boundary of the exit candle.
+				book.close(candles[i].OpenTime, exitPrice)
+				positionSide = ""
+				reversalPending = false
+				cooldownUntil = i + config.CooldownBars
 				continue
 			}
+			if reversalPending {
+				book.close(closeTime(candles[i]), closes[i])
+				positionSide = ""
+				reversalPending = false
+				cooldownUntil = i + config.CooldownBars
+				continue
+			}
+			book.settle(closeTime(candles[i]))
+		}
+		if i == len(candles)-1 {
+			break
 		}
 
-		updateDrawdown()
+		nextTime, nextPrice := closeTime(candles[i+1]), closes[i+1]
+		if positionSide != "" {
+			fast := sma(closes, i, config.FastWindow)
+			slow := sma(closes, i, config.SlowWindow)
+			reversalPending = positionSide == "long" && fast < slow || positionSide == "short" && fast > slow
+			continue
+		}
+		if i < cooldownUntil {
+			continue
+		}
+
+		side := scalpSignalAt(closes, highs, lows, volumes, i, config)
+		if side == "" {
+			continue
+		}
+		tpPct, slPct, ok := scalpTPSLPercents(closes, highs, lows, i, config)
+		if !ok {
+			continue
+		}
+		direction := 1.0
+		if side == "short" {
+			direction = -1
+		}
+		positionSide, entryIndex = side, i+1
+		book.open(nextTime, nextPrice, direction)
+		takeProfitPrice = nextPrice * (1 + direction*tpPct/100)
+		stopLossPrice = nextPrice * (1 - direction*slPct/100)
 	}
 
-	if inPosition {
-		last := candles[len(candles)-1]
-		lastPrice := closes[len(closes)-1]
-		closePosition(len(candles)-1, lastPrice)
-		trades[len(trades)-1].ExitTime = last.OpenTime
+	if positionSide != "" {
+		last := len(candles) - 1
+		book.close(closeTime(candles[last]), closes[last])
 	}
-
-	buyHoldReturn := (closes[len(closes)-1] - closes[0]) / closes[0] * 100
-	totalReturn := (equity - 1) * 100
-	return Result{
-		StrategyName:     scalpStrategyName(config),
-		Symbol:           candles[0].Symbol,
-		Interval:         candles[0].Interval,
-		Start:            candles[0].OpenTime,
-		End:              candles[len(candles)-1].OpenTime,
-		InitialEquity:    1,
-		FinalEquity:      equity,
-		TotalReturnPct:   totalReturn,
-		BuyHoldReturnPct: buyHoldReturn,
-		ExcessReturnPct:  totalReturn - buyHoldReturn,
-		MaxDrawdownPct:   maxDrawdown * 100,
-		Trades:           trades,
-		WinRatePct:       winRate(trades),
-	}, nil
+	return book.result(scalpStrategyName(config), candles, closes), nil
 }
 
 func LatestScalpTPSLSignal(candles []marketdata.Candle, config ScalpTPSLConfig) (string, bool, error) {

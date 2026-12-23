@@ -105,8 +105,8 @@ func TestRunScalpTPSLUsesIntrabarStopLossConservatively(t *testing.T) {
 	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	candles := testBacktestCandlesWithRanges(start,
 		[]float64{100, 100, 101, 102, 102},
-		[]float64{100, 100, 101, 103, 102},
-		[]float64{100, 100, 101, 99, 102},
+		[]float64{100, 100, 101, 103, 103},
+		[]float64{100, 100, 101, 99, 101},
 	)
 
 	result, err := RunScalpTPSL(candles, ScalpTPSLConfig{
@@ -127,6 +127,29 @@ func TestRunScalpTPSLUsesIntrabarStopLossConservatively(t *testing.T) {
 	}
 	if first.ReturnPct >= 0 {
 		t.Fatalf("return pct = %f, want stop loss", first.ReturnPct)
+	}
+	if !first.EntryTime.Equal(candles[3].CloseTime) || !first.ExitTime.Equal(candles[4].OpenTime) {
+		t.Fatalf("wrong trade times: %+v", first)
+	}
+}
+
+func TestRunScalpTPSLIgnoresEntryBarRange(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	candles := testBacktestCandlesWithRanges(start,
+		[]float64{100, 100, 101, 102, 102},
+		[]float64{100, 100, 101, 103, 102},
+		[]float64{100, 100, 101, 99, 102},
+	)
+	result, err := RunScalpTPSL(candles, ScalpTPSLConfig{
+		FastWindow: 1, SlowWindow: 2, TakeProfitPct: .5, StopLossPct: .5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Trades) != 1 || result.Trades[0].ExitPrice != 102 ||
+		!result.Trades[0].ExitTime.Equal(candles[4].CloseTime) {
+		t.Fatalf("entry bar must not trigger TP/SL: %+v", result.Trades)
 	}
 }
 

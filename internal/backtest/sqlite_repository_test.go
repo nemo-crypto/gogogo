@@ -32,17 +32,19 @@ func TestSQLiteRepositorySaveRun(t *testing.T) {
 			FeeRate:    0.001,
 		},
 		Result: Result{
-			StrategyName:   "sma_crossover_2_3",
-			Symbol:         "BTCUSDT",
-			Interval:       "1h",
-			Start:          time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
-			End:            time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC),
-			InitialEquity:  1,
-			FinalEquity:    1.1,
-			TotalReturnPct: 10,
-			MaxDrawdownPct: 2,
-			Trades:         []Trade{{ReturnPct: 10}},
-			WinRatePct:     100,
+			StrategyName:     "sma_crossover_2_3",
+			Symbol:           "BTCUSDT",
+			Interval:         "1h",
+			Start:            time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+			End:              time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC),
+			InitialEquity:    1,
+			FinalEquity:      1.1,
+			TotalReturnPct:   10,
+			MaxDrawdownPct:   2,
+			Trades:           []Trade{{ReturnPct: 10}},
+			WinRatePct:       100,
+			NetWinRatePct:    50,
+			NetExpectancyPct: -.1,
 		},
 	})
 	if err != nil {
@@ -76,4 +78,9 @@ func TestSQLiteRepositorySaveRun(t *testing.T) {
 	if records[0].Symbol != "BTCUSDT" {
 		t.Fatalf("symbol = %q, want BTCUSDT", records[0].Symbol)
 	}
+	if records[0].WinRatePct != 100 || !records[0].NetWinRatePct.Valid || records[0].NetWinRatePct.Float64 != 50 ||
+		!records[0].NetExpectancyPct.Valid || records[0].NetExpectancyPct.Float64 != -.1 {
+		t.Fatalf("incorrect persisted metrics: %+v", records[0])
+	}
+
 }

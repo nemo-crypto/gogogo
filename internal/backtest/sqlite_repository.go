@@ -49,7 +49,18 @@ ON backtest_runs (strategy_name, exchange, market_type, symbol, interval, create
 	if err := addColumnIfMissing(ctx, db, "backtest_runs", "buy_hold_return_pct", "REAL NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-	return addColumnIfMissing(ctx, db, "backtest_runs", "excess_return_pct", "REAL NOT NULL DEFAULT 0")
+	if err := addColumnIfMissing(ctx, db, "backtest_runs", "excess_return_pct", "REAL NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	for _, column := range []string{
+		"net_win_rate_pct", "gross_expectancy_pct", "net_expectancy_pct", "profit_factor",
+		"cost_drag_pp", "funding_cost_pct_sum", "trades_per_day",
+	} {
+		if err := addColumnIfMissing(ctx, db, "backtest_runs", column, "REAL"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addColumnIfMissing(ctx context.Context, db *sql.DB, table string, column string, definition string) error {
@@ -77,6 +88,9 @@ func addColumnIfMissing(ctx context.Context, db *sql.DB, table string, column st
 		return err
 	}
 
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	_, err = db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+definition+`;`)
 	return err
 }
@@ -89,26 +103,33 @@ type SaveRunRequest struct {
 }
 
 type RunRecord struct {
-	ID               int64
-	StrategyName     string
-	Exchange         string
-	MarketType       string
-	Symbol           string
-	Interval         string
-	Start            time.Time
-	End              time.Time
-	FastWindow       int
-	SlowWindow       int
-	FeeRate          float64
-	InitialEquity    float64
-	FinalEquity      float64
-	TotalReturnPct   float64
-	BuyHoldReturnPct float64
-	ExcessReturnPct  float64
-	MaxDrawdownPct   float64
-	TradeCount       int
-	WinRatePct       float64
-	CreatedAt        time.Time
+	ID                 int64
+	StrategyName       string
+	Exchange           string
+	MarketType         string
+	Symbol             string
+	Interval           string
+	Start              time.Time
+	End                time.Time
+	FastWindow         int
+	SlowWindow         int
+	FeeRate            float64
+	InitialEquity      float64
+	FinalEquity        float64
+	TotalReturnPct     float64
+	BuyHoldReturnPct   float64
+	ExcessReturnPct    float64
+	MaxDrawdownPct     float64
+	TradeCount         int
+	WinRatePct         float64
+	NetWinRatePct      sql.NullFloat64
+	GrossExpectancyPct sql.NullFloat64
+	NetExpectancyPct   sql.NullFloat64
+	ProfitFactor       sql.NullFloat64
+	CostDragPct        sql.NullFloat64
+	FundingCostPct     sql.NullFloat64
+	TradesPerDay       sql.NullFloat64
+	CreatedAt          time.Time
 }
 
 type ListRunsQuery struct {
@@ -126,8 +147,8 @@ INSERT INTO backtest_runs (
 	strategy_name, exchange, market_type, symbol, interval, start_time, end_time,
 	fast_window, slow_window, fee_rate, initial_equity, final_equity,
 	total_return_pct, buy_hold_return_pct, excess_return_pct, max_drawdown_pct,
-	trade_count, win_rate_pct, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	trade_count, win_rate_pct, net_win_rate_pct, gross_expectancy_pct, net_expectancy_pct, profit_factor, cost_drag_pp, funding_cost_pct_sum, trades_per_day, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 `,
 		result.StrategyName,
 		request.Exchange,
@@ -147,6 +168,13 @@ INSERT INTO backtest_runs (
 		result.MaxDrawdownPct,
 		len(result.Trades),
 		result.WinRatePct,
+		result.NetWinRatePct,
+		result.GrossExpectancyPct,
+		result.NetExpectancyPct,
+		result.ProfitFactor,
+		result.CostDragPct,
+		result.FundingCostPct,
+		result.TradesPerDay,
 		time.Now().UTC(),
 	)
 	if err != nil {
@@ -193,7 +221,7 @@ func (r *SQLiteRepository) ListRuns(ctx context.Context, query ListRunsQuery) ([
 SELECT id, strategy_name, exchange, market_type, symbol, interval, start_time, end_time,
 	fast_window, slow_window, fee_rate, initial_equity, final_equity,
 	total_return_pct, buy_hold_return_pct, excess_return_pct, max_drawdown_pct,
-	trade_count, win_rate_pct, created_at
+	trade_count, win_rate_pct, net_win_rate_pct, gross_expectancy_pct, net_expectancy_pct, profit_factor, cost_drag_pp, funding_cost_pct_sum, trades_per_day, created_at
 FROM backtest_runs
 %s
 ORDER BY %s DESC
@@ -227,6 +255,13 @@ LIMIT ?;
 			&record.MaxDrawdownPct,
 			&record.TradeCount,
 			&record.WinRatePct,
+			&record.NetWinRatePct,
+			&record.GrossExpectancyPct,
+			&record.NetExpectancyPct,
+			&record.ProfitFactor,
+			&record.CostDragPct,
+			&record.FundingCostPct,
+			&record.TradesPerDay,
 			&record.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -247,7 +282,11 @@ func normalizeSortBy(sortBy string) string {
 	case "excess_return_pct", "excess":
 		return "excess_return_pct"
 	case "win_rate_pct", "win-rate":
+		return "net_win_rate_pct"
+	case "gross-win-rate":
 		return "win_rate_pct"
+	case "net-expectancy":
+		return "net_expectancy_pct"
 	case "trade_count", "trades":
 		return "trade_count"
 	case "max_drawdown_pct", "drawdown":
